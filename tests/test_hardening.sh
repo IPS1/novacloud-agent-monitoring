@@ -26,7 +26,10 @@ FAKE
 chmod 755 "$T/creds"
 
 # --- 1. eval is gone from the agent -----------------------------------------
-check "agent contains no eval" bash -c "! grep -nE '^[[:space:]]*[^#[:space:]].*\\beval\\b' '$REPO/ips1_agent.sh'"
+no_eval() { ! grep -vE '^[[:space:]]*#' "$1" | grep -qE '\beval\b'; }
+check "agent contains no eval" no_eval "$REPO/ips1_agent.sh"
+git -C "$REPO" show origin/main:ips1_agent.sh > "$T/old_agent.sh" 2>/dev/null && \
+	check "(control) the eval check does catch the old agent" bash -c "$(declare -f no_eval); no_eval '$T/old_agent.sh'; [ \$? -ne 0 ]"
 
 # --- 2. a hostile token is refused before sealing ---------------------------
 rm -f "$T/marker" "$T/creds.calls"
