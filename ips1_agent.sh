@@ -294,6 +294,25 @@ fi
 # ips1_update.sh merges new keys in, but a run can happen before it does.
 TopProcesses="${TopProcesses:-1}"
 
+# Where the agent may write. /etc/ips1 is root-owned (the updater runs as root
+# and installs files there), so the unprivileged ips1 user keeps its lock, debug
+# log and pending gateway URL in STATE_DIR instead. A host still on the old
+# layout, where /etc/ips1 belongs to ips1 and no state directory exists yet,
+# falls back to ScriptPath until ips1_update.sh or the installer migrates it.
+STATE_DIR=/var/lib/ips1
+[ -d "$STATE_DIR" ] && [ -w "$STATE_DIR" ] || STATE_DIR="$ScriptPath"
+# creds hardcodes this path; the installer pre-creates it owned by ips1 so seal
+# can write it without write access to the directory.
+CREDS_STORE=/etc/ips1/.d
+PENDING_URL_FILE="$STATE_DIR/gateway_url"
+
+# Before first enrollment the installer leaves the gateway URL in PENDING_URL_FILE
+# (new layout) or ips1.cfg (old layout, sourced above).
+if [ -z "$GATEWAY_URL" ] && [ -f "$PENDING_URL_FILE" ] && [ ! -L "$PENDING_URL_FILE" ]; then
+	IFS= read -r GATEWAY_URL < "$PENDING_URL_FILE" || true
+	valid_gateway_url "$GATEWAY_URL" || GATEWAY_URL=""
+fi
+
 # Serialize agent runs. Two overlapping runs — a manual invocation racing the
 # systemd timer, a slow tick overlapping the next, or the self-heal reset racing
 # an in-flight run — can both enter the enroll+seal path and leave the gateway
@@ -301,7 +320,7 @@ TopProcesses="${TopProcesses:-1}"
 # a manual reinstall. Hold an exclusive whole-run lock; if another run already
 # holds it, exit 0 and let that run finish this cycle. Fail open (run without the
 # lock) when flock is unavailable so monitoring never silently stops.
-LOCK_FILE="$ScriptPath/.lock"
+LOCK_FILE="$STATE_DIR/.lock"
 if command -v flock >/dev/null 2>&1 && ( : >>"$LOCK_FILE" ) 2>/dev/null; then
 	exec 9>>"$LOCK_FILE"
 	if ! flock -n 9; then
@@ -318,20 +337,20 @@ fi
 unset creds
 
 # Reset the agent to its pre-enrollment state so the enrollment block below (or
-# the next timer tick) re-enrolls from scratch. Restores GATEWAY_URL into
-# ips1.cfg first, because the installer blanks that line after the first
-# enrollment and the sealed store we are about to delete is its only remaining
-# copy — without it a later tick could not reach the gateway to re-enroll.
-# Safe against a genuinely deauthorized instance: re-enrollment goes through
-# the enroll route, which the gateway verifies live against Nova and refuses if the
-# instance no longer qualifies, so this can never re-authorize a revoked host.
+# the next timer tick) re-enrolls from scratch. Keeps GATEWAY_URL in
+# PENDING_URL_FILE first, because the sealed store we are about to empty is its
+# only remaining copy — without it a later tick could not reach the gateway to
+# re-enroll. Safe against a genuinely deauthorized instance: re-enrollment goes
+# through the enroll route, which the gateway verifies live against Nova and
+# refuses if the instance no longer qualifies, so this can never re-authorize a
+# revoked host.
 reset_enrollment() {
-	if [ -n "$GATEWAY_URL" ] && valid_gateway_url "$GATEWAY_URL"; then
-		# The URL is validated and its sed metacharacters (& and the | delimiter
-		# cannot occur in the allowed charset, \ is escaped anyway) are escaped.
-		sed -i "s|^GATEWAY_URL=.*|GATEWAY_URL=\"${GATEWAY_URL//\\/\\\\}\"|" "$ScriptPath"/ips1.cfg 2>/dev/null || true
+	if [ -n "$GATEWAY_URL" ] && valid_gateway_url "$GATEWAY_URL" && [ ! -L "$PENDING_URL_FILE" ]; then
+		( umask 077; printf '%s\n' "$GATEWAY_URL" > "$PENDING_URL_FILE" ) 2>/dev/null || true
 	fi
-	rm -f /etc/ips1/.d
+	# Empty the store rather than unlink it: ips1 owns the file but not its
+	# directory. Fall back to rm for the old layout.
+	: > "$CREDS_STORE" 2>/dev/null || rm -f "$CREDS_STORE"
 	SERVER_TOKEN=""
 	SID=""
 }
@@ -427,9 +446,12 @@ then
 	# The gateway URL and token are now sealed into the encrypted, machine-bound
 	# credential store, which is authoritative from here on (loaded via `creds
 	# reveal` at the top of every run). Blank the plaintext GATEWAY_URL out of
-	# ips1.cfg so it no longer appears in any on-disk config file. This run keeps
+	# ips1.cfg (and the pending-URL file) so it no longer appears on disk. This run keeps
 	# using the in-memory $GATEWAY_URL; subsequent runs get it from the store.
+	# Best effort for the old layout, where ips1.cfg is still ours to edit; the
+	# fixed replacement text carries no caller data.
 	sed -i 's|^GATEWAY_URL=.*|GATEWAY_URL=""|' "$ScriptPath"/ips1.cfg 2>/dev/null || true
+	rm -f "$PENDING_URL_FILE"
 	echo "IPS1 agent enrolled successfully (SID=$SID)."
 fi
 
@@ -485,10 +507,10 @@ H=$((10#$(date +%H)))
 M=$((10#$(date +%M)))
 
 # Clear debug.log every day at midnight
-if [ "$H" -eq 0 ] && [ "$M" -eq 0 ] && [ -f "$ScriptPath"/debug.log ]
+if [ "$H" -eq 0 ] && [ "$M" -eq 0 ] && [ -f "$STATE_DIR"/debug.log ]
 then
-	rm -f "$ScriptPath"/debug.log
-	if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Cleared debug.log" >> "$ScriptPath"/debug.log; fi
+	rm -f "$STATE_DIR"/debug.log
+	if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Cleared debug.log" >> "$STATE_DIR"/debug.log; fi
 fi
 
 # Start timers
@@ -498,14 +520,14 @@ tTIMEDIFF=0
 if [ "$M" -eq 0 ]
 then
 	# Clear ips1_cron.log every hour
-	if [ -f "$ScriptPath"/ips1_cron.log ]
+	if [ -f "$STATE_DIR"/ips1_cron.log ]
 	then
-		rm -f "$ScriptPath"/ips1_cron.log
-		if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Cleared ips1_cron.log" >> "$ScriptPath"/debug.log; fi
+		rm -f "$STATE_DIR"/ips1_cron.log
+		if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Cleared ips1_cron.log" >> "$STATE_DIR"/debug.log; fi
 	fi
 fi
 
-if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Starting IPS1 Agent v$Version" >> "$ScriptPath"/debug.log; fi
+if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Starting IPS1 Agent v$Version" >> "$STATE_DIR"/debug.log; fi
 
 # Kill any lingering agent processes
 HTProcesses=$(pgrep -f ips1_agent.sh | wc -l)
@@ -513,11 +535,11 @@ if [ -z "$HTProcesses" ]
 then
 	HTProcesses=0
 fi
-if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Found $HTProcesses agent processes\n$(ps aux | grep 'ips1_agent.sh')" >> "$ScriptPath"/debug.log; fi
+if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Found $HTProcesses agent processes\n$(ps aux | grep 'ips1_agent.sh')" >> "$STATE_DIR"/debug.log; fi
 
 if [ "$HTProcesses" -ge 50 ]
 then
-	if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Killing $HTProcesses lingering agent processes" >> "$ScriptPath"/debug.log; fi
+	if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Killing $HTProcesses lingering agent processes" >> "$STATE_DIR"/debug.log; fi
 	pgrep -f ips1_agent.sh | xargs -r kill -9
 fi
 if [ "$HTProcesses" -ge 10 ]
@@ -527,7 +549,7 @@ then
 		PID_TIME=$(ps -p "$PID" -oetime= | tr '-' ':' | awk -F: '{total=0; m=1;} {for (i=0; i < NF; i++) {total += $(NF-i)*m; m *= i >= 2 ? 24 : 60 }} {print total}')
 		if [ -n "$PID_TIME" ] && [ "$PID_TIME" -ge 90 ]
 		then
-			if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Killing PID $PID, running for $PID_TIME seconds" >> "$ScriptPath"/debug.log; fi
+			if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Killing PID $PID, running for $PID_TIME seconds" >> "$STATE_DIR"/debug.log; fi
 			kill -9 "$PID"
 		fi
 	done
@@ -537,7 +559,7 @@ fi
 # Automatically detect the active network interfaces
 NetworkInterfacesArray=()
 while IFS='' read -r line; do NetworkInterfacesArray+=("$line"); done < <(ip a | grep BROADCAST | grep 'state UP' | awk '{print $2}' | awk -F ":" '{print $1}' | awk -F "@" '{print $1}')
-if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Network Interfaces: ${NetworkInterfacesArray[*]}" >> "$ScriptPath"/debug.log; fi
+if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Network Interfaces: ${NetworkInterfacesArray[*]}" >> "$STATE_DIR"/debug.log; fi
 
 # Initial network usage
 declare -A aRX
@@ -559,7 +581,7 @@ do
 	[ -n "${WantNIC[$NIC_NAME]+x}" ] || continue
 	aRX[$NIC_NAME]=$NIC_RX
 	aTX[$NIC_NAME]=$NIC_TX
-	if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Network Interface $NIC_NAME RX: ${aRX[$NIC_NAME]} TX: ${aTX[$NIC_NAME]}" >> "$ScriptPath"/debug.log; fi
+	if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Network Interface $NIC_NAME RX: ${aRX[$NIC_NAME]} TX: ${aTX[$NIC_NAME]}" >> "$STATE_DIR"/debug.log; fi
 done < <(awk -F: 'NR>2 {iface=$1; gsub(/[[:space:]]/,"",iface); split($2,f," "); print iface, f[1], f[9]}' /proc/net/dev)
 
 # Check Services
@@ -571,7 +593,7 @@ then
 	for i in "${CheckServicesArray[@]}"
 	do
 		SRVCSR[$i]=$(( ${SRVCSR[$i]} + $(servicestatus "$i") ))
-		if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Service $i status: ${SRVCSR[$i]}" >> "$ScriptPath"/debug.log; fi
+		if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Service $i status: ${SRVCSR[$i]}" >> "$STATE_DIR"/debug.log; fi
 	done
 fi
 
@@ -595,7 +617,7 @@ do
 	IFS=$'\t' read -r i _ _ _ _ DF_SRC <<< "$DF_ROW"
 	[[ $DF_SRC == /* ]] || continue
 	vDISKs[$i]=$(mount_kname "$DF_SRC" "$i" "$LSBLK_P")
-	if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Disk $i: ${vDISKs[$i]}" >> "$ScriptPath"/debug.log; fi
+	if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Disk $i: ${vDISKs[$i]}" >> "$STATE_DIR"/debug.log; fi
 done
 declare -A BlockSize
 declare -A IOPSRead
@@ -628,7 +650,7 @@ done < <(awk '{print $3, $4, $6, $8, $10}' /proc/diskstats)
 
 for i in "${!vDISKs[@]}"
 do
-	if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) IOPS Disk $i: ${vDISKs[$i]}" >> "$ScriptPath"/debug.log; fi
+	if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) IOPS Disk $i: ${vDISKs[$i]}" >> "$STATE_DIR"/debug.log; fi
 	# An unresolved mountpoint has no device; keep counters at 0 (and never use
 	# an empty string as an array subscript — older bash rejects it).
 	DEV=${vDISKs[$i]}
@@ -649,7 +671,7 @@ do
 	then
 		BlockSize[$i]=512
 	fi
-	if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Disk $i Block Size: ${BlockSize[$i]} IOPS Read: ${IOPSRead[$i]} Write: ${IOPSWrite[$i]}" >> "$ScriptPath"/debug.log; fi
+	if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Disk $i Block Size: ${BlockSize[$i]} IOPS Read: ${IOPSRead[$i]} Write: ${IOPSWrite[$i]}" >> "$STATE_DIR"/debug.log; fi
 done
 
 # Zpool IOPS
@@ -671,14 +693,14 @@ then
 			pipes[$pool]="$pipe"
 			timeout 60 zpool iostat -v -p "$pool" "$remaining_seconds" 2 | awk 'BEGIN{found=0} /capacity/ {found++} found==2' | grep "$pool" > "$pipe" &
 			pids[$pool]=$!
-			if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) zpool $pool mounted at ${zpools_mountpoints[$pool]} starting iostat pid ${pids[$pool]} pipe ${pipes[$pool]} for $remaining_seconds seconds" >> "$ScriptPath"/debug.log; fi
+			if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) zpool $pool mounted at ${zpools_mountpoints[$pool]} starting iostat pid ${pids[$pool]} pipe ${pipes[$pool]} for $remaining_seconds seconds" >> "$STATE_DIR"/debug.log; fi
 		done
 	fi
 fi
 
 # Calculate how many how many data sample loops
 RunTimes=$(echo | awk "{print 60 / $CollectEveryXSeconds}")
-if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Collecting data for $RunTimes loops" >> "$ScriptPath"/debug.log; fi
+if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Collecting data for $RunTimes loops" >> "$STATE_DIR"/debug.log; fi
 
 # Memory totals cannot change between samples — read both once, in one pass
 read -r bRAM cRAM <<< "$(awk '/^MemTotal:/ {t=$2} /^SwapTotal:/ {s=$2} END{print t+0, s+0}' /proc/meminfo)"
@@ -704,7 +726,7 @@ for X in $(seq "$RunTimes")
 do
 	# Get vmstat
 	VMSTAT=$(vmstat "$CollectEveryXSeconds" 2 | tail -1)
-	if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) $VMSTAT" >> "$ScriptPath"/debug.log; fi
+	if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) $VMSTAT" >> "$STATE_DIR"/debug.log; fi
 
 	# CPU clock: per-core MHz rounded and summed in one pass
 	CPUSpeed=$(awk -F': *' '/^cpu MHz/ {s += int($2 + 0.5)} END{printf "%d", s}' /proc/cpuinfo)
@@ -735,9 +757,9 @@ do
 			tl1 + l1, tl5 + l5, tl15 + l15, tspd + spd
 	}')"
 
-	if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) CPU: $CPU IO wait: $CPUwa Steal time: $CPUst User time: $CPUus System time: $CPUsy Load: $loadavg1 $loadavg5 $loadavg15" >> "$ScriptPath"/debug.log; fi
+	if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) CPU: $CPU IO wait: $CPUwa Steal time: $CPUst User time: $CPUus System time: $CPUsy Load: $loadavg1 $loadavg5 $loadavg15" >> "$STATE_DIR"/debug.log; fi
 	if [ "$DEBUG" -eq 1 ]; then
-      echo -e "$ScriptStartTime-$(date +%T]) RAM: $RAM Swap: $RAMSwap Buffers: $RAMBuff Cache: $RAMCache" >> "$ScriptPath"/debug.log
+      echo -e "$ScriptStartTime-$(date +%T]) RAM: $RAM Swap: $RAMSwap Buffers: $RAMBuff Cache: $RAMCache" >> "$STATE_DIR"/debug.log
     fi
 
 	# Network usage
@@ -760,13 +782,13 @@ do
 		tTX[$NIC_NAME]=$(( ${tTX[$NIC_NAME]:-0} + TX ))
 	done < <(awk -F: 'NR>2 {iface=$1; gsub(/[[:space:]]/,"",iface); split($2,f," "); print iface, f[1], f[9]}' /proc/net/dev)
 
-	if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Network Traffic: ${tRX[*]} ${tTX[*]}" >> "$ScriptPath"/debug.log; fi
+	if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Network Traffic: ${tRX[*]} ${tTX[*]}" >> "$STATE_DIR"/debug.log; fi
 
 	# Check if minute changed, so we can end the loop
 	MM=$((10#$(date +%M)))
 	if [ "$MM" -ne "$M" ]
 	then
-		if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Minute changed, ending loop" >> "$ScriptPath"/debug.log; fi
+		if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Minute changed, ending loop" >> "$STATE_DIR"/debug.log; fi
 		break
 	fi
 done
@@ -834,7 +856,7 @@ Hostname=$(uname -n | base64 | tr -d '\n\r\t ')
 # Server uptime
 Uptime=$(awk '{print $1}' < /proc/uptime | awk '{printf "%18.0f",$1}' | xargs)
 
-if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) User: $User OS: $OS Kernel: $Kernel Hostname: $Hostname Uptime: $Uptime" >> "$ScriptPath"/debug.log; fi
+if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) User: $User OS: $OS Kernel: $Kernel Hostname: $Hostname Uptime: $Uptime" >> "$STATE_DIR"/debug.log; fi
 
 # lscpu
 lscpu=$(lscpu)
@@ -884,9 +906,9 @@ read -r CPU CPUwa CPUst CPUus CPUsy CPUidle loadavg1 loadavg5 loadavg15 RAM RAMS
 		tram / x, (swapsize > 0 ? tswap / x : 0), tbuff / x, tcache / x
 }')"
 
-if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) CPU Model: $CPUModel Sockets: $CPUSockets Cores: $CPUCores Threads: $CPUThreads Speed: $CPUSpeed CPU: $CPU IO wait: $CPUwa Steal time: $CPUst User time: $CPUus System time: $CPUsy Load: $loadavg1 $loadavg5 $loadavg15" >> "$ScriptPath"/debug.log; fi
+if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) CPU Model: $CPUModel Sockets: $CPUSockets Cores: $CPUCores Threads: $CPUThreads Speed: $CPUSpeed CPU: $CPU IO wait: $CPUwa Steal time: $CPUst User time: $CPUus System time: $CPUsy Load: $loadavg1 $loadavg5 $loadavg15" >> "$STATE_DIR"/debug.log; fi
 
-if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) RAM Size: $RAMSize Usage: $RAM Swap Size: $RAMSwapSize Usage: $RAMSwap Buffers: $RAMBuff Cache: $RAMCache" >> "$ScriptPath"/debug.log; fi
+if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) RAM Size: $RAMSize Usage: $RAM Swap Size: $RAMSwapSize Usage: $RAMSwap Buffers: $RAMBuff Cache: $RAMCache" >> "$STATE_DIR"/debug.log; fi
 
 # Disks inodes. The base64 blob below is the legacy payload; the array is what
 # the line protocol needs. -P keeps a long device name on one line, the same
@@ -948,14 +970,14 @@ then
 	then
 		for pool in "${zpoolsray[@]}"
 		do
-			if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) zpool $pool mounted at ${zpools_mountpoints[$pool]} reading from iostat pipe" >> "$ScriptPath"/debug.log; fi
+			if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) zpool $pool mounted at ${zpools_mountpoints[$pool]} reading from iostat pipe" >> "$STATE_DIR"/debug.log; fi
 			zpooloutput=$(<"${pipes[$pool]}")
-			if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) zpool $pool iostat output: $zpooloutput" >> "$ScriptPath"/debug.log; fi
+			if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) zpool $pool iostat output: $zpooloutput" >> "$STATE_DIR"/debug.log; fi
 			if [ "$zpooloutput" != "Terminated" ] && [ -n "$zpooloutput" ]
 			then
 				read_bytes_per_sec=$(echo "$zpooloutput" | awk '{print $(NF-1)}')
 				write_bytes_per_sec=$(echo "$zpooloutput" | awk '{print $NF}')
-				if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) zpool $pool read bytes per sec: $read_bytes_per_sec write bytes per sec: $write_bytes_per_sec" >> "$ScriptPath"/debug.log; fi
+				if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) zpool $pool read bytes per sec: $read_bytes_per_sec write bytes per sec: $write_bytes_per_sec" >> "$STATE_DIR"/debug.log; fi
 				kill "${pids[$pool]}" 2>/dev/null
 				rm "${pipes[$pool]}" 2>/dev/null
 				IOPS="$IOPS${zpools_mountpoints[$pool]},$read_bytes_per_sec,$write_bytes_per_sec;"
@@ -965,7 +987,7 @@ then
 fi
 IOPS=$(echo -ne "$IOPS" | base64 | tr -d '\n\r\t ')
 
-if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) lsblk: $(lsblk -l | base64 | tr -d '\n\r\t ') Disks: $DISKs Inodes: $INODEs IOPS: $IOPS" >> "$ScriptPath"/debug.log; fi
+if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) lsblk: $(lsblk -l | base64 | tr -d '\n\r\t ') Disks: $DISKs Inodes: $INODEs IOPS: $IOPS" >> "$STATE_DIR"/debug.log; fi
 
 # Total network usage and IP addresses
 RX=0
@@ -998,7 +1020,7 @@ NICS=$(echo -ne "$NICS" | base64 | tr -d '\n\r\t ')
 IPv4=$(echo -ne "$IPv4" | base64 | tr -d '\n\r\t ')
 IPv6=$(echo -ne "$IPv6" | base64 | tr -d '\n\r\t ')
 
-if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Network Interfaces: $NICS IPv4: $IPv4 IPv6: $IPv6" >> "$ScriptPath"/debug.log; fi
+if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Network Interfaces: $NICS IPv4: $IPv4 IPv6: $IPv6" >> "$STATE_DIR"/debug.log; fi
 
 # Check Services
 SRVCS=""
@@ -1018,7 +1040,7 @@ then
 fi
 SRVCS=$(echo -ne "$SRVCS" | base64 | tr -d '\n\r\t ')
 
-if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Services: $SRVCS" >> "$ScriptPath"/debug.log; fi
+if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Services: $SRVCS" >> "$STATE_DIR"/debug.log; fi
 
 # Disks usage
 DISKs=""
@@ -1029,7 +1051,7 @@ do
 done
 DISKs=$(echo -ne "$DISKs" | base64 | tr -d '\n\r\t ')
 
-if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) DISKs: $DISKs" >> "$ScriptPath"/debug.log; fi
+if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) DISKs: $DISKs" >> "$STATE_DIR"/debug.log; fi
 
 # Custom Variables
 CV=""
@@ -1041,7 +1063,7 @@ then
 	fi
 fi
 
-if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) CV: $CV" >> "$ScriptPath"/debug.log; fi
+if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) CV: $CV" >> "$STATE_DIR"/debug.log; fi
 
 # Top processes: the five heaviest by CPU and the five by memory.
 #
@@ -1085,7 +1107,7 @@ then
 	TOPPROC_MEM=$(printf '%s\n' "$TOPPROC_ALL" | sort -rn -k3,3 | head -n 5)
 fi
 
-if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Top by CPU: $(echo -ne "$TOPPROC_CPU" | tr '\n' ';')" >> "$ScriptPath"/debug.log; fi
+if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Top by CPU: $(echo -ne "$TOPPROC_CPU" | tr '\n' ';')" >> "$STATE_DIR"/debug.log; fi
 
 # Secured Connection
 if [ "$SecuredConnection" -gt 0 ]
@@ -1230,10 +1252,10 @@ elif [ "$GW_HTTP_CODE" = "401" ]; then
   # a fresh token — no manual reinstall needed. The gateway's live Nova check at
   # enroll time remains the security boundary, so a deauthorized host stays out.
   echo "ERROR: gateway rejected SERVER_TOKEN (401); dropping stale credentials to re-enroll on the next run."
-  if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Gateway 401, token rejected; resetting enrollment" >> "$ScriptPath"/debug.log; fi
+  if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Gateway 401, token rejected; resetting enrollment" >> "$STATE_DIR"/debug.log; fi
   reset_enrollment
 else
   echo "ERROR: gateway returned HTTP $GW_HTTP_CODE: $(cat "$GW_RESPONSE_FILE")"
-  if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Gateway HTTP $GW_HTTP_CODE: $(cat "$GW_RESPONSE_FILE")" >> "$ScriptPath"/debug.log; fi
+  if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Gateway HTTP $GW_HTTP_CODE: $(cat "$GW_RESPONSE_FILE")" >> "$STATE_DIR"/debug.log; fi
 fi
 rm -f "$GW_RESPONSE_FILE"
