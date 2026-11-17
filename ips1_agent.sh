@@ -225,6 +225,62 @@ collect_df() {
 	return 0
 }
 # --- disk discovery (end) ---
+# --- Credential handling ----------------------------------------------------
+# Everything that crosses a trust boundary (the sealed store, the enroll
+# response, the metadata service) is checked against a strict pattern before it
+# is used, and nothing from those sources is ever evaluated as shell.
+
+# CREDS_BIN is a plain assignment on purpose: no environment override.
+CREDS_BIN=/usr/local/bin/creds
+
+# st_ + 64 lowercase hex, exactly what the gateway's token package mints.
+valid_token() { [[ "$1" =~ ^st_[0-9a-f]{64}$ ]]; }
+# An OpenStack instance uuid.
+valid_sid() { [[ "$1" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; }
+valid_project_id() { [[ "$1" =~ ^[0-9A-Za-z-]{1,64}$ ]]; }
+# https only: the token is sent to this URL.
+valid_gateway_url() { [[ "$1" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._/-]*)?$ ]]; }
+
+# parse_creds reads `creds reveal` output on stdin: lines of KEY="value"
+# (Go %q quoting, which does not escape $ or backticks, so the output must never
+# be eval'd). Only the three known keys are accepted and each value must match
+# its strict pattern, which excludes quotes and backslashes, so a value that
+# needed escaping is rejected rather than interpreted. All three variables are
+# set only if every line is acceptable; on any problem none are, and the caller
+# treats the host as not enrolled.
+parse_creds() {
+	local line key val p_gw="" p_tok="" p_sid=""
+	while IFS= read -r line || [ -n "$line" ]; do
+		[ -n "$line" ] || continue
+		if [[ ! "$line" =~ ^([A-Z_]+)=\"([^\"]*)\"$ ]]; then
+			echo "IPS1 agent: unreadable line in credential store output; ignoring store." >&2
+			return 1
+		fi
+		key="${BASH_REMATCH[1]}"
+		val="${BASH_REMATCH[2]}"
+		case "$key" in
+			GATEWAY_URL)  valid_gateway_url "$val" || { echo "IPS1 agent: invalid GATEWAY_URL in credential store; ignoring store." >&2; return 1; }; p_gw="$val" ;;
+			SERVER_TOKEN) valid_token "$val"       || { echo "IPS1 agent: invalid SERVER_TOKEN in credential store; ignoring store." >&2; return 1; }; p_tok="$val" ;;
+			SID)          valid_sid "$val"         || { echo "IPS1 agent: invalid SID in credential store; ignoring store." >&2; return 1; }; p_sid="$val" ;;
+			*)            echo "IPS1 agent: unexpected key in credential store; ignoring store." >&2; return 1 ;;
+		esac
+	done
+	printf -v GATEWAY_URL '%s' "$p_gw"
+	printf -v SERVER_TOKEN '%s' "$p_tok"
+	printf -v SID '%s' "$p_sid"
+}
+
+# seal_credentials validates before it hands anything to creds, so a hostile
+# enroll response can never reach the sealed store.
+seal_credentials() {   # seal_credentials <gateway_url> <token> <sid>
+	valid_gateway_url "$1" || { echo "ERROR: refusing to seal: gateway URL is not a valid https URL." >&2; return 1; }
+	valid_token "$2"       || { echo "ERROR: refusing to seal: server token has an unexpected format." >&2; return 1; }
+	valid_sid "$3"         || { echo "ERROR: refusing to seal: SID is not a valid instance uuid." >&2; return 1; }
+	"$CREDS_BIN" seal --gateway "$1" --token "$2" --sid "$3"
+}
+
+# Sourced (by the tests) rather than executed: stop after the definitions.
+(return 0 2>/dev/null) && return 0
 
 # Load configuration file
 if [ -f "$ScriptPath"/ips1.cfg ]
@@ -255,10 +311,11 @@ if command -v flock >/dev/null 2>&1 && ( : >>"$LOCK_FILE" ) 2>/dev/null; then
 fi
 
 # Load gateway cred from the machine-bound (key derived from /etc/machine-id);
-creds=$(/usr/local/bin/creds reveal 2>/dev/null)
+creds=$("$CREDS_BIN" reveal 2>/dev/null)
 if [ -n "$creds" ]; then
-	eval "$creds"
+	parse_creds <<<"$creds" || { GATEWAY_URL=""; SERVER_TOKEN=""; SID=""; }
 fi
+unset creds
 
 # Reset the agent to its pre-enrollment state so the enrollment block below (or
 # the next timer tick) re-enrolls from scratch. Restores GATEWAY_URL into
@@ -269,8 +326,10 @@ fi
 # the enroll route, which the gateway verifies live against Nova and refuses if the
 # instance no longer qualifies, so this can never re-authorize a revoked host.
 reset_enrollment() {
-	if [ -n "$GATEWAY_URL" ]; then
-		sed -i "s|^GATEWAY_URL=.*|GATEWAY_URL=\"$GATEWAY_URL\"|" "$ScriptPath"/ips1.cfg 2>/dev/null || true
+	if [ -n "$GATEWAY_URL" ] && valid_gateway_url "$GATEWAY_URL"; then
+		# The URL is validated and its sed metacharacters (& and the | delimiter
+		# cannot occur in the allowed charset, \ is escaped anyway) are escaped.
+		sed -i "s|^GATEWAY_URL=.*|GATEWAY_URL=\"${GATEWAY_URL//\\/\\\\}\"|" "$ScriptPath"/ips1.cfg 2>/dev/null || true
 	fi
 	rm -f /etc/ips1/.d
 	SERVER_TOKEN=""
@@ -340,6 +399,14 @@ then
 		echo "ERROR: could not read uuid/project_id from OpenStack metadata; cannot enroll." >&2
 		exit 1
 	fi
+	if ! valid_sid "$SID" || ! valid_project_id "$PROJECT_ID"; then
+		echo "ERROR: OpenStack metadata uuid/project_id have an unexpected format; cannot enroll." >&2
+		exit 1
+	fi
+	if ! valid_gateway_url "$GATEWAY_URL"; then
+		echo "ERROR: GATEWAY_URL is not a valid https URL; cannot enroll. Re-run the installer." >&2
+		exit 1
+	fi
 	ENROLL_RESPONSE=$(curl -fsS --max-time 30 -XPOST "$GATEWAY_URL$API_PREFIX/enroll" \
 		-H "Content-Type: application/json" \
 		-d "{\"sid\":\"$SID\",\"project_id\":\"$PROJECT_ID\"}") || {
@@ -348,10 +415,12 @@ then
 	}
 	SERVER_TOKEN=$(printf '%s' "$ENROLL_RESPONSE" | sed -n 's/.*"server_token":"\([^"]*\)".*/\1/p')
 	if [ -z "$SERVER_TOKEN" ]; then
-		echo "ERROR: gateway returned no server_token. Response: $ENROLL_RESPONSE" >&2
+		# Never echo the response body: it goes to the journal and may carry a
+		# credential or other data the gateway did not mean for a log.
+		echo "ERROR: gateway enroll response contained no server_token. Will retry next run." >&2
 		exit 0
 	fi
-	/usr/local/bin/creds seal --gateway "$GATEWAY_URL" --token "$SERVER_TOKEN" --sid "$SID" || {
+	seal_credentials "$GATEWAY_URL" "$SERVER_TOKEN" "$SID" || {
 		echo "ERROR: failed to seal credentials after enrollment." >&2
 		exit 1
 	}
