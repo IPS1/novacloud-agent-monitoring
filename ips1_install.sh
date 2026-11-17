@@ -69,11 +69,34 @@ for var in IPS1_GATEWAY_URL; do
 done
 echo "... done."
 
+# Layout (root owns everything the updater, which runs as root, installs):
+#   /etc/ips1              root:ips1 0750  agent, updater, config; ips1 can read, not write
+#   /etc/ips1/.d           ips1:ips1 0600  sealed credential store (creds writes it in place)
+#   /var/lib/ips1          ips1:ips1 0700  lock, debug log, pending gateway URL
+CONF_DIR=/etc/ips1
+STATE_DIR=/var/lib/ips1
+
+# Everything below is interpolated into a config file that the agent sources as
+# shell, so it is checked against a strict pattern first and the script refuses
+# on anything else. This runs before any change to the system.
+sed_escape() { printf '%s' "$1" | sed -e 's/[\\|&/]/\\&/g'; }
+
+echo "Validating installer arguments..."
+if ! [[ "$IPS1_GATEWAY_URL" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._/-]*)?$ ]]; then
+	echo "ERROR: IPS1_GATEWAY_URL must be an https:// URL (letters, digits, . - : / _ only); refusing to install." >&2
+	exit 1
+fi
+if ! [[ "$2" =~ ^[A-Za-z0-9_.@,-]*$ ]]; then
+	echo "ERROR: CheckServices (second parameter) may only contain letters, digits and _ . @ , - ; refusing to install." >&2
+	exit 1
+fi
+echo "... done."
+
 # Check if install script is run by root
 echo "Checking root privileges..."
 if [ "$EUID" -ne 0 ]
-  then echo "ERROR: Please run the install script as root."
-  exit
+  then echo "ERROR: Please run the install script as root." >&2
+  exit 1
 fi
 echo "... done."
 
@@ -82,8 +105,8 @@ echo "... done."
 # $3 (RunningProcesses) keep their positions. It is now ignored — the agent
 # always runs as the unprivileged 'ips1' user.
 if [ -z "$1" ]
-	then echo "ERROR: First parameter (reserved) missing."
-	exit
+	then echo "ERROR: First parameter (reserved) missing." >&2
+	exit 1
 fi
 
 # Check if system has crontab and a download tool
@@ -117,34 +140,42 @@ case "$AGENT_FLAG" in
 esac
 echo "... done."
 
-# Remove old agent (if exists)
+# Remove old agent (if exists). This is also the migration for the old layout,
+# where /etc/ips1 belonged to the ips1 user: stop everything that runs as ips1
+# first so nothing can write while root deletes, then remove the tree (rm -rf
+# never follows symlinks) and build the new layout from scratch. The sealed
+# store goes with it, so the host re-enrolls on its first run.
 echo "Checking if there's any old IPS1 agent already installed..."
-if [ -d /etc/ips1 ]
+if [ -d "$CONF_DIR" ] || [ -e "$STATE_DIR" ]
 then
 	echo "Old IPS1 agent found, deleting it..."
-	rm -rf /etc/ips1
+	systemctl disable --now ips1-agent.timer >/dev/null 2>&1 || true
+	systemctl stop ips1-agent.service >/dev/null 2>&1 || true
+	if id -u ips1 >/dev/null 2>&1; then pkill -9 -u "$(id -u ips1)" 2>/dev/null || true; fi
+	rm -rf "$CONF_DIR" "$STATE_DIR"
 else
 	echo "No old IPS1 agent found..."
 fi
 echo "... done."
 
-# Creating agent folder
+# Creating agent folder (root-owned from the start, so nothing fetched into it
+# was ever writable by anyone else)
 echo "Creating the IPS1 agent folder..."
-mkdir -p /etc/ips1
+install -d -m 0755 -o root -g root "$CONF_DIR"
 echo "... done."
 
 # Fetching the agent
 echo "Fetching the agent..."
-fetch_file "https://raw.githubusercontent.com/$GITHUB_REPO/$BRANCH/ips1_agent.sh" /etc/ips1/ips1_agent.sh
+fetch_file "https://raw.githubusercontent.com/$GITHUB_REPO/$BRANCH/ips1_agent.sh" "$CONF_DIR/ips1_agent.sh"
 echo "... done."
 
 # Fetching the config file
 echo "Fetching the config file..."
-fetch_file "https://raw.githubusercontent.com/$GITHUB_REPO/$BRANCH/ips1.cfg" /etc/ips1/ips1.cfg
+fetch_file "https://raw.githubusercontent.com/$GITHUB_REPO/$BRANCH/ips1.cfg" "$CONF_DIR/ips1.cfg"
 echo "... done."
 
 echo "Fetching the updater..."
-fetch_file "https://raw.githubusercontent.com/$GITHUB_REPO/$BRANCH/ips1_update.sh" /etc/ips1/ips1_update.sh
+fetch_file "https://raw.githubusercontent.com/$GITHUB_REPO/$BRANCH/ips1_update.sh" "$CONF_DIR/ips1_update.sh"
 echo "... done."
 
 # Fetch the credential loader binary (pre-built, salt embedded at release time)
@@ -159,33 +190,22 @@ echo "... done."
 
 # Strip Windows line endings (CRLF → LF) if present
 echo "Ensuring Unix (LF) line endings..."
-sed -i 's/\r$//' /etc/ips1/ips1_agent.sh
-sed -i 's/\r$//' /etc/ips1/ips1.cfg
-sed -i 's/\r$//' /etc/ips1/ips1_update.sh
+sed -i 's/\r$//' "$CONF_DIR/ips1_agent.sh"
+sed -i 's/\r$//' "$CONF_DIR/ips1.cfg"
+sed -i 's/\r$//' "$CONF_DIR/ips1_update.sh"
 echo "... done."
 
-# Record the gateway URL in the agent config for first-run self-enrollment.
-echo "Recording gateway URL for agent self-enrollment..."
-sed -i "s|^GATEWAY_URL=\"\"|GATEWAY_URL=\"$IPS1_GATEWAY_URL\"|" /etc/ips1/ips1.cfg
-echo "... done."
-
-# Check if any services are to be monitored
+# Check if any services are to be monitored (already validated above; escaped anyway)
 echo "Checking if any services should be monitored..."
-if [ "$2" != "0" ]
+if [ -n "$2" ] && [ "$2" != "0" ]
 then
 	echo "Services found, inserting them into the agent config..."
-	sed -i "s/CheckServices=\"\"/CheckServices=\"$2\"/" /etc/ips1/ips1.cfg
+	sed -i "s|^CheckServices=\"\"|CheckServices=\"$(sed_escape "$2")\"|" "$CONF_DIR/ips1.cfg"
 fi
 echo "... done."
 
-# Check if 'View running processes' should be enabled
-echo "Checking if 'View running processes' should be enabled..."
-if [ "$3" -eq "1" ]
-then
-	echo "Enabling 'View running processes' in the agent config..."
-	sed -i "s/RunningProcesses=0/RunningProcesses=1/" /etc/ips1/ips1.cfg
-fi
-echo "... done."
+# The third parameter (RunningProcesses) is accepted for backward compatibility
+# and ignored: the agent no longer collects a running-process snapshot.
 
 # Killing any running IPS1 agents
 echo "Making sure no IPS1 agent scripts are currently running..."
@@ -200,18 +220,29 @@ then
 	pkill -9 -u `id -u ips1`
 	echo "Deleting ips1 user..."
 	userdel ips1
-	echo "Creating the new ips1 user..."
-	useradd ips1 -r -d /etc/ips1 -s /bin/false
-	echo "Assigning permissions for the ips1 user..."
-	chown -R ips1:ips1 /etc/ips1
-	chmod -R 700 /etc/ips1
-else
-	echo "The ips1 user doesn't exist, creating it now..."
-	useradd ips1 -r -d /etc/ips1 -s /bin/false
-	echo "Assigning permissions for the ips1 user..."
-	chown -R ips1:ips1 /etc/ips1
-	chmod -R 700 /etc/ips1
 fi
+echo "Creating the ips1 user..."
+useradd ips1 -r -d "$CONF_DIR" -s /bin/false
+echo "... done."
+
+# Permissions. ips1 may read and run the agent but owns none of the files the
+# root-run updater replaces, and cannot create entries in $CONF_DIR.
+echo "Assigning permissions..."
+chown root:ips1 "$CONF_DIR"
+chmod 0750 "$CONF_DIR"
+chown root:ips1 "$CONF_DIR/ips1_agent.sh" "$CONF_DIR/ips1.cfg"
+chmod 0750 "$CONF_DIR/ips1_agent.sh"
+chmod 0640 "$CONF_DIR/ips1.cfg"
+chown root:root "$CONF_DIR/ips1_update.sh"
+chmod 0700 "$CONF_DIR/ips1_update.sh"
+# creds writes the sealed store in place, so it exists up front, owned by ips1.
+install -m 0600 -o ips1 -g ips1 /dev/null "$CONF_DIR/.d"
+# Everything the agent itself writes lives here.
+install -d -m 0700 -o ips1 -g ips1 "$STATE_DIR"
+# Gateway URL for first-run self-enrollment (validated above). The agent removes
+# it once enrollment succeeds.
+( umask 077; printf '%s\n' "$IPS1_GATEWAY_URL" > "$STATE_DIR/gateway_url" )
+chown ips1:ips1 "$STATE_DIR/gateway_url"
 echo "... done."
 
 # Removing any old ips1 cronjob (if exists from prior installs)
