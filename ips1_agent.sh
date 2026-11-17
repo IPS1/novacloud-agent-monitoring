@@ -974,22 +974,6 @@ fi
 
 if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) CV: $CV" >> "$ScriptPath"/debug.log; fi
 
-# Running Processes
-RPS1=""
-RPS2=""
-if [ "$RunningProcesses" -gt 0 ]
-then
-	if [ -f "$ScriptPath"/running_proc.txt ]
-	then
-		# Get initial 'running processes' snapshot, saved from last run
-		RPS1=$(cat "$ScriptPath"/running_proc.txt)
-	fi
-	# Get the current 'running processes' snapshot
-	RPS2=$(ps -Ao pid,ppid,uid,user:20,pcpu,pmem,cputime,etime,comm,cmd --no-headers)
-	RPS2=$(echo -ne "$RPS2" | base64 -w 0 | sed 's/ //g')
-	# Save the current snapshot for next run
-	echo "$RPS2" > "$ScriptPath"/running_proc.txt
-fi
 # Top processes: the five heaviest by CPU and the five by memory.
 #
 # The process NAME (comm) is collected, never the command line: an argument can
