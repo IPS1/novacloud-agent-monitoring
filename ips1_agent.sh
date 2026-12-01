@@ -57,6 +57,173 @@ proc_cpu_jiffies() {
 	}' /proc/[0-9]*/stat 2>/dev/null
 }
 
+# --- disk discovery (begin) ---
+# Pure parsing helpers for disk discovery. Nothing in here reads a global, and
+# only mount_kname (readlink) and collect_df (df) touch the system. Kept in one
+# block so the tests can extract it with sed.
+
+# lp_tag_escape prints VALUE escaped for an InfluxDB line-protocol tag value
+# (comma, space and equals sign get a backslash). A value that cannot be made
+# safe -- empty, or holding a backslash or any control character -- prints
+# nothing and returns 1, so the caller can drop the row instead of sending a
+# line the gateway would reject as a whole batch.
+lp_tag_escape() {
+	local LC_ALL=C v=$1
+	[ -n "$v" ] || return 1
+	case $v in
+		*\\*) return 1 ;;
+	esac
+	[[ $v =~ [[:cntrl:]] ]] && return 1
+	v=${v//,/\\,}
+	v=${v// /\\ }
+	v=${v//=/\\=}
+	printf '%s' "$v"
+}
+
+# df_rows reads `df -TP` style output on stdin and prints one TAB-separated line
+# per usable row: mountpoint, fstype, size, used, avail, source. The mountpoint
+# is everything after the sixth field, so spaces in it survive. Headers, rows
+# whose three numbers are not plain integers (a "-" from btrfs/zfs inodes),
+# tmpfs/devtmpfs and mountpoints that cannot be tag-escaped are skipped.
+df_rows() {
+	local line src fst size used avail mnt
+	local re='^[[:space:]]*([^[:space:]]+)[[:space:]]+([^[:space:]]+)[[:space:]]+([^[:space:]]+)[[:space:]]+([^[:space:]]+)[[:space:]]+([^[:space:]]+)[[:space:]]+([^[:space:]]+)[[:space:]]+(.*)$'
+	while IFS= read -r line || [ -n "$line" ]
+	do
+		[[ $line =~ $re ]] || continue
+		src=${BASH_REMATCH[1]}
+		fst=${BASH_REMATCH[2]}
+		size=${BASH_REMATCH[3]}
+		used=${BASH_REMATCH[4]}
+		avail=${BASH_REMATCH[5]}
+		mnt=${BASH_REMATCH[7]}
+		[[ $size =~ ^[0-9]+$ && $used =~ ^[0-9]+$ && $avail =~ ^[0-9]+$ ]] || continue
+		case $fst in tmpfs|devtmpfs) continue ;; esac
+		lp_tag_escape "$mnt" > /dev/null || continue
+		printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$mnt" "$fst" "$size" "$used" "$avail" "$src"
+	done
+}
+
+# block_devices reads `lsblk -P -b -o KNAME,PKNAME,TYPE,SIZE,FSTYPE,LABEL,MOUNTPOINT`
+# on stdin and prints "kname size_bytes mounted formatted partitions" for every
+# reportable whole disk, sorted by kname. Mounted/formatted look at the disk and
+# everything stacked on it (partitions, LVM, crypt, md). OpenStack config
+# drives are left out. Returns 1 with no output when PKNAME is missing (lsblk
+# too old to show the parent chain), because then nothing can be attributed.
+block_devices() {
+	local input
+	input=$(cat)
+	[[ $input == *'PKNAME='* ]] || return 1
+	printf '%s\n' "$input" | awk '
+	function field(line, key,    m, s) {
+		# lsblk -P values never hold a raw double quote (it prints \x22)
+		if (match(line, "(^| )" key "=\"[^\"]*\"")) {
+			s = substr(line, RSTART, RLENGTH)
+			sub(/^ /, "", s)
+			sub("^" key "=\"", "", s)
+			sub(/"$/, "", s)
+			return s
+		}
+		return ""
+	}
+	{
+		k = field($0, "KNAME")
+		if (k == "") next
+		nrows++
+		known[k] = 1
+		type[k] = field($0, "TYPE")
+		size[k] = field($0, "SIZE")
+		p = field($0, "PKNAME")
+		if (p != "") {
+			if (!((k SUBSEP p) in edge)) { edge[k SUBSEP p] = 1; parents[k] = parents[k] " " p }
+			if (type[k] == "part") parts[p]++
+		}
+		if (field($0, "MOUNTPOINT") != "") mnt[k] = 1
+		if (field($0, "FSTYPE") != "") fs[k] = 1
+		l = tolower(field($0, "LABEL")); f = tolower(field($0, "FSTYPE"))
+		if (l == "config-2" || f == "iso9660") cfg[k] = 1
+	}
+	END {
+		for (k in known) {
+			# walk from k up through every parent; k contributes its own flags
+			# to each whole disk it reaches
+			delete seen; n = 0; stack[++n] = k; seen[k] = 1
+			while (n > 0) {
+				c = stack[n--]
+				if (type[c] == "disk") {
+					if (mnt[k]) dmnt[c] = 1
+					if (fs[k]) dfs[c] = 1
+					if (cfg[k]) dcfg[c] = 1
+				}
+				np = split(parents[c], pl, " ")
+				for (i = 1; i <= np; i++) if (!(pl[i] in seen)) { seen[pl[i]] = 1; stack[++n] = pl[i] }
+			}
+		}
+		for (k in known) {
+			if (type[k] != "disk" || size[k] + 0 <= 0) continue
+			if (k ~ /^(loop|sr|ram|zram|fd|nbd)/) continue
+			if (dcfg[k]) continue
+			printf "%s %s %s %s %d\n", k, size[k], (dmnt[k] ? "true" : "false"), (dfs[k] ? "true" : "false"), parts[k] + 0
+		}
+	}' | LC_ALL=C sort
+}
+
+# mount_kname SOURCE MOUNTPOINT LSBLK_PAIRS prints the kernel device name that
+# /proc/diskstats uses for a mount. lsblk's NAME for an LVM volume is
+# "vg-lv" but the kernel calls it dm-0, so a /dev/ source is resolved through
+# readlink; anything else falls back to the KNAME of the lsblk row mounted at
+# MOUNTPOINT (the lsblk -P text is passed in as a string).
+mount_kname() {
+	local src=$1 mnt=$2 pairs=$3 real
+	if [[ $src == /dev/* ]]
+	then
+		real=$(readlink -f "$src" 2>/dev/null)
+		if [ -n "${real##*/}" ]
+		then
+			printf '%s\n' "${real##*/}"
+			return 0
+		fi
+	fi
+	printf '%s\n' "$pairs" | MNT="$mnt" awk '
+	function unhex(s,    out, h, c) {
+		# lsblk -P prints unsafe characters as \xHH
+		out = ""
+		while ((i = index(s, "\\x")) > 0) {
+			h = tolower(substr(s, i + 2, 2))
+			c = index("0123456789abcdef", substr(h, 1, 1)) - 1
+			c = c * 16 + index("0123456789abcdef", substr(h, 2, 1)) - 1
+			out = out substr(s, 1, i - 1) sprintf("%c", c)
+			s = substr(s, i + 4)
+		}
+		return out s
+	}
+	function field(line, key,    s) {
+		if (match(line, "(^| )" key "=\"[^\"]*\"")) {
+			s = substr(line, RSTART, RLENGTH)
+			sub(/^ /, "", s)
+			sub("^" key "=\"", "", s)
+			sub(/"$/, "", s)
+			return s
+		}
+		return ""
+	}
+	{
+		m = field($0, "MOUNTPOINT")
+		if (m != "" && unhex(m) == ENVIRON["MNT"]) { print field($0, "KNAME"); exit }
+	}'
+}
+
+# collect_df ARGS... prints df output for local filesystems and for network
+# filesystems separately. A hung NFS/CIFS mount blocks df until timeout kills it
+# and discards everything it had printed, so the local call must never stat a
+# network mount. Each call has its own header line; df_rows skips the extras.
+collect_df() {
+	timeout 3 df -l "$@" -x tmpfs -x devtmpfs 2>/dev/null
+	timeout 3 df "$@" -t nfs -t nfs4 -t cifs -t smb3 -t smbfs -t fuse.sshfs -t glusterfs -t fuse.glusterfs -t ceph -t fuse.ceph -t 9p 2>/dev/null
+	return 0
+}
+# --- disk discovery (end) ---
+
 # Load configuration file
 if [ -f "$ScriptPath"/ips1.cfg ]
 then
@@ -341,10 +508,22 @@ fi
 # Resolve mountpoint→device and capture the starting /proc/diskstats counters
 # with one pass per data source instead of grep pipelines per disk.
 declare -A vDISKs
-LSBLK_L=$(lsblk -l)
-for i in $(timeout 3 df | awk '$1 ~ /\// {print $(NF)}')
+# One lsblk read feeds the mount fallback, the unmounted-volume report and the
+# sector-size table. An lsblk failure leaves it empty: unknown, not zero disks.
+LSBLK_P=$(lsblk -P -b -o KNAME,PKNAME,TYPE,SIZE,FSTYPE,LABEL,MOUNTPOINT 2>/dev/null) || LSBLK_P=""
+# df is read once, line by line (a mountpoint may hold spaces), and shared with
+# the disk usage report below. Local and network mounts are collected apart so
+# a hung NFS mount cannot take the local disks with it.
+DISKsArray=()
+while IFS= read -r DF_ROW
 do
-	vDISKs[$i]=$(printf '%s\n' "$LSBLK_L" | awk -v mp="$i" '{for (f = 2; f <= NF; f++) if ($f == mp) {print $1; exit}}')
+	DISKsArray+=("$DF_ROW")
+done < <(collect_df -TPB1 | df_rows)
+for DF_ROW in "${DISKsArray[@]}"
+do
+	IFS=$'\t' read -r i _ _ _ _ DF_SRC <<< "$DF_ROW"
+	[[ $DF_SRC == /* ]] || continue
+	vDISKs[$i]=$(mount_kname "$DF_SRC" "$i" "$LSBLK_P")
 	if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Disk $i: ${vDISKs[$i]}" >> "$ScriptPath"/debug.log; fi
 done
 declare -A BlockSize
@@ -357,10 +536,13 @@ declare -A IOPSWriteOps
 
 # Device → physical sector size, first match wins (lsblk lists each device once)
 declare -A PHYSEC
-while read -r DEV_NAME DEV_PHYSEC _
+# Keyed by KNAME, the same name /proc/diskstats and mount_kname use.
+PHYSEC_RE='^KNAME="([^"]*)" PHY-SEC="([^"]*)"'
+while IFS= read -r DEV_LINE
 do
-	[ -n "${PHYSEC[$DEV_NAME]+x}" ] || PHYSEC[$DEV_NAME]=$DEV_PHYSEC
-done < <(lsblk -l -b -o NAME,PHY-SEC,MOUNTPOINTS | sed 1d)
+	[[ $DEV_LINE =~ $PHYSEC_RE ]] || continue
+	[ -n "${PHYSEC[${BASH_REMATCH[1]}]+x}" ] || PHYSEC[${BASH_REMATCH[1]}]=${BASH_REMATCH[2]}
+done < <(lsblk -P -b -o KNAME,PHY-SEC 2>/dev/null)
 
 # Device → diskstats counters: reads completed ($4), sectors read ($6),
 # writes completed ($8), sectors written ($10)
@@ -639,9 +821,13 @@ if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) RAM Size: $RA
 # the line protocol needs. -P keeps a long device name on one line, the same
 # reason the disk usage read above uses it.
 INODEsArray=()
-IFS=$'\n' read -d '' -r -a INODEsArray < <(timeout 3 df -TiP 2>/dev/null | sed 1d | grep -v -E 'tmpfs' | awk '{print $(NF)","$2","$3","$4","$5";"}')
-
-INODEs=$(echo -ne "$(timeout 3 df -Ti | sed 1d | grep -v -E 'tmpfs' | awk '{print $(NF)","$3","$4","$5";"}')" | tr -d '\n\r\t ' | base64 | tr -d '\n\r\t ')
+INODEs=""
+while IFS=$'\t' read -r INO_MNT INO_FS INO_TOTAL INO_USED INO_FREE _
+do
+	INODEsArray+=("$INO_MNT"$'\t'"$INO_FS"$'\t'"$INO_TOTAL"$'\t'"$INO_USED"$'\t'"$INO_FREE")
+	INODEs="$INODEs$INO_MNT,$INO_TOTAL,$INO_USED,$INO_FREE;"
+done < <(collect_df -TiP | df_rows)
+INODEs=$(echo -ne "$INODEs" | tr -d '\n\r\t ' | base64 | tr -d '\n\r\t ')
 
 # Disks IOPS
 IOPS=""
@@ -765,10 +951,9 @@ if [ "$DEBUG" -eq 1 ]; then echo -e "$ScriptStartTime-$(date +%T]) Services: $SR
 
 # Disks usage
 DISKs=""
-IFS=$'\n' read -d '' -r -a DISKsArray < <(timeout 3 df -TPB1 | sed 1d | grep -v -E 'tmpfs' | awk '{print $(NF)","$2","$3","$4","$5";"}')
 for i in "${DISKsArray[@]}"
 do
-	IFS=',' read -r mount_point filesystem_type total_size used_size available_size <<< "$i"
+	IFS=$'\t' read -r mount_point filesystem_type total_size used_size available_size _ <<< "$i"
 	DISKs="$DISKs$mount_point,$filesystem_type,$total_size,$used_size,$available_size;"
 done
 DISKs=$(echo -ne "$DISKs" | base64 | tr -d '\n\r\t ')
@@ -895,7 +1080,7 @@ for DISK in "${!IOPSRead[@]}"; do
   READ_BPS=${IOPSRead[$DISK]}
   WRITE_BPS=${IOPSWrite[$DISK]}
   LINES="$LINES
-disk_throughput,sid=$SID,host=$HOST,mountpoint=$DISK,device=${vDISKs[$DISK]} read_bps=${READ_BPS}i,write_bps=${WRITE_BPS}i $TIMESTAMP"
+disk_throughput,sid=$SID,host=$HOST,mountpoint=$(lp_tag_escape "$DISK"),device=${vDISKs[$DISK]} read_bps=${READ_BPS}i,write_bps=${WRITE_BPS}i $TIMESTAMP"
 done
 
 # Add TRUE disk IOPS stats (ops/sec from operation counters)
@@ -904,36 +1089,45 @@ for DISK in "${!IOPSReadOps[@]}"; do
   WRITE_IOPS=${IOPSWriteOps[$DISK]}
   TOTAL_IOPS=$(awk -v x="$READ_IOPS" -v y="$WRITE_IOPS" 'BEGIN{printf "%.2f", x+y}')
   LINES="$LINES
-disk_iops,sid=$SID,host=$HOST,mountpoint=$DISK,device=${vDISKs[$DISK]} read_iops=$READ_IOPS,write_iops=$WRITE_IOPS,total_iops=$TOTAL_IOPS $TIMESTAMP"
+disk_iops,sid=$SID,host=$HOST,mountpoint=$(lp_tag_escape "$DISK"),device=${vDISKs[$DISK]} read_iops=$READ_IOPS,write_iops=$WRITE_IOPS,total_iops=$TOTAL_IOPS $TIMESTAMP"
 done
 
 # Add disk size & usage
 for entry in "${DISKsArray[@]}"; do
-  # strip any trailing semicolon from the CSV entry
-  clean_entry="${entry%;}"
-  IFS=',' read -r MNT FSTYPE TOTAL USED AVAIL <<< "$clean_entry"
-  # A mount point may legally contain a comma, which mis-splits this line and
-  # would send a non-number as a field value. InfluxDB rejects the whole gzip
-  # batch on one malformed line, so a guard here protects every other line in
-  # it -- the same guard the inode loop below carries.
+  IFS=$'\t' read -r MNT FSTYPE TOTAL USED AVAIL _ <<< "$entry"
+  # df_rows already vets the numbers; the guard stays so one malformed line can
+  # never get the whole gzip batch rejected.
   case "$TOTAL$USED$AVAIL" in
     ''|*[!0-9]*) continue ;;
   esac
   LINES="$LINES
-disk_size,sid=$SID,host=$HOST,mountpoint=$MNT,fstype=$FSTYPE total_bytes=${TOTAL}i,used_bytes=${USED}i,avail_bytes=${AVAIL}i $TIMESTAMP"
+disk_size,sid=$SID,host=$HOST,mountpoint=$(lp_tag_escape "$MNT"),fstype=$(lp_tag_escape "$FSTYPE") total_bytes=${TOTAL}i,used_bytes=${USED}i,avail_bytes=${AVAIL}i $TIMESTAMP"
 done
 
 # Add disk inodes. A filesystem that does not count inodes (btrfs, zfs) reports
 # "-" for all three, which is not a number, so it is skipped rather than sent.
 for entry in "${INODEsArray[@]}"; do
-  clean_entry="${entry%;}"
-  IFS=',' read -r IMNT IFSTYPE ITOTAL IUSED IFREE <<< "$clean_entry"
+  IFS=$'\t' read -r IMNT IFSTYPE ITOTAL IUSED IFREE _ <<< "$entry"
   case "$ITOTAL$IUSED$IFREE" in
     ''|*[!0-9]*) continue ;;
   esac
   LINES="$LINES
-disk_inodes,sid=$SID,host=$HOST,mountpoint=$IMNT,fstype=$IFSTYPE total=${ITOTAL}i,used=${IUSED}i,free=${IFREE}i $TIMESTAMP"
+disk_inodes,sid=$SID,host=$HOST,mountpoint=$(lp_tag_escape "$IMNT"),fstype=$(lp_tag_escape "$IFSTYPE") total=${ITOTAL}i,used=${IUSED}i,free=${IFREE}i $TIMESTAMP"
 done
+
+# Add every whole disk lsblk sees, mounted or not, so an attached but
+# unformatted/unmounted volume is still reported. If lsblk failed or is too old
+# to show parents, nothing is emitted: unknown, not zero.
+if BLOCK_DEVS=$(block_devices <<< "$LSBLK_P")
+then
+  while read -r BD_NAME BD_SIZE BD_MOUNTED BD_FORMATTED BD_PARTS
+  do
+    [ -n "$BD_NAME" ] || continue
+    BD_TAG=$(lp_tag_escape "$BD_NAME") || continue
+    LINES="$LINES
+disk_device,sid=$SID,host=$HOST,device=$BD_TAG size_bytes=${BD_SIZE}i,mounted=$BD_MOUNTED,formatted=$BD_FORMATTED,partitions=${BD_PARTS}i $TIMESTAMP"
+  done <<< "$BLOCK_DEVS"
+fi
 
 # Add the top processes. by and rank are tags, so this is at most ten series per
 # instance whatever the VM runs; the name is a field, because a process name as
