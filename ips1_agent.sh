@@ -59,7 +59,7 @@ proc_cpu_jiffies() {
 
 # --- disk discovery (begin) ---
 # Pure parsing helpers for disk discovery. Nothing in here reads a global, and
-# only mount_kname (readlink) and collect_df (df) touch the system. Kept in one
+# only mount_kname (readlink, -b) and collect_df (df) touch the system. Kept in one
 # block so the tests can extract it with sed.
 
 # lp_tag_escape prints VALUE escaped for an InfluxDB line-protocol tag value
@@ -178,7 +178,9 @@ mount_kname() {
 	if [[ $src == /dev/* ]]
 	then
 		real=$(readlink -f "$src" 2>/dev/null)
-		if [ -n "${real##*/}" ]
+		# readlink -f prints a path that does not exist too: /dev/root (shown
+		# by df on some images) would become "root", which diskstats never has.
+		if [ -n "${real##*/}" ] && [ -b "$real" ]
 		then
 			printf '%s\n' "${real##*/}"
 			return 0
